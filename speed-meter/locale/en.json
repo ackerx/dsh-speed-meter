@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Speed meter",
+    "description": "Shows instant decode speed and TTFT-based prefill estimates for the current session, measured from the DSH llm/stream hook.",
+    "detail": "docs/DETAIL.md"
+  }
+}

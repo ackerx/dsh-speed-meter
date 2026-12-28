@@ -1,0 +1,8 @@
+- insert:
+    - id: speed-meter
+      name: '@local/speed-meter'
+      config:
+        windowSec: 3
+        maxHistory: 20
+        includeReasoning: true
+        includeToolCalls: true

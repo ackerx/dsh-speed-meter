@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "即时速度",
+    "description": "在当前会话的输入框下方显示即时解码速度与基于首 token 延迟的预填充估算，数据来自 DSH 的 llm/stream 钩子。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}
