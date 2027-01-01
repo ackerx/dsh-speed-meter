@@ -5,14 +5,16 @@
  * unchanged, and a small JSON snapshot is served on a same-origin route
  * (`/api/speed-meter?session=<id>`) for the Client dock bar to poll.
  *
- * Decode speed is a sliding-window estimate over content deltas. Adapters
- * usually emit one delta per token, but batching varies, so each completed
- * call calibrates tokens-per-delta from its final usage and the most recent
- * calibration for the same provider+model is reused.
+ * Decode speed is a sliding-window estimate over content deltas. It is
+ * calibrated from completed calls by characters per output token (falling
+ * back to tokens per delta), because adapters batch deltas differently.
+ * The calibration is an EWMA per provider+model, not a single stale sample.
  *
- * Prefill speed is a TTFT estimate: (inputTokens - cacheReadTokens) / TTFT,
- * computed only once the usage chunk arrives. It includes queueing and
- * transport, so it is labelled as an estimate everywhere it is shown.
+ * Prefill speed is a TTFT estimate using uncached input only:
+ * (inputTokens + cacheWriteTokens) / TTFT. DSH TokenUsage counts are
+ * disjoint: inputTokens is already uncached, cacheReadTokens is separate.
+ * It includes queueing and transport, so it is labelled as an estimate
+ * everywhere it is shown.
  *
  * No imports from DSH packages: a locally linked bundle cannot resolve them.
  * State is process-local and derived from the live stream only; nothing is
@@ -27,6 +29,9 @@ const DEFAULTS = {
 };
 
 const MAX_EVENTS_PER_CALL = 5000;
+// Prior only, before the first completed call calibrates this provider+model.
+// Chars-per-token is far less sensitive to delta batching than delta counts.
+const DEFAULT_CHARS_PER_TOKEN = 3.5;
 
 function isContentDelta(chunk) {
   if (chunk.type === 'text-delta') return chunk.text.length > 0;
@@ -58,9 +63,9 @@ function recordChunk(call, chunk) {
   if (call.firstContentTime === null && isContentDelta(chunk)) call.firstContentTime = now;
   if (chunk.type === 'text-delta') {
     pushEvent(call, now, 'text', chunk.text.length);
-  } else if (chunk.type === 'reasoning-delta' && call.cfg.includeReasoning) {
+  } else if (chunk.type === 'reasoning-delta') {
     pushEvent(call, now, 'reasoning', chunk.text.length);
-  } else if (chunk.type === 'tool-call-delta' && call.cfg.includeToolCalls) {
+  } else if (chunk.type === 'tool-call-delta') {
     pushEvent(call, now, 'tool', chunk.argumentsDelta.length);
   } else if (chunk.type === 'usage') {
     call.usage = chunk.usage;
@@ -78,6 +83,12 @@ function pushEvent(call, t, kind, chars) {
   }
 }
 
+function isCountedKind(cfg, kind) {
+  if (kind === 'reasoning') return cfg.includeReasoning;
+  if (kind === 'tool') return cfg.includeToolCalls;
+  return true;
+}
+
 function summarize(call, calibrations) {
   const end = call.endTime ?? call.usageTime ?? Date.now();
   const ttftMs = call.firstContentTime ? call.firstContentTime - call.startTime : null;
@@ -85,18 +96,43 @@ function summarize(call, calibrations) {
   let prefillEst = null;
   let avgDecode = null;
   let cacheHitPct = null;
-  if (usage && ttftMs && ttftMs > 0) {
-    const effective = Math.max(0, (usage.inputTokens ?? 0) - (usage.cacheReadTokens ?? 0));
+  // DSH TokenUsage is disjoint: inputTokens is already uncached input.
+  // Adapters omit cacheReadTokens/cacheWriteTokens when they are zero, so
+  // treat missing cache fields as 0 instead of discarding the estimate.
+  if (usage && ttftMs && ttftMs > 0 && Number.isFinite(usage.inputTokens)) {
+    const cacheRead = typeof usage.cacheReadTokens === 'number' ? usage.cacheReadTokens : 0;
+    const cacheWrite = typeof usage.cacheWriteTokens === 'number' ? usage.cacheWriteTokens : 0;
+    const effective = Math.max(0, usage.inputTokens + cacheWrite);
     prefillEst = effective / (ttftMs / 1000);
-    if (usage.inputTokens > 0) cacheHitPct = ((usage.cacheReadTokens ?? 0) / usage.inputTokens) * 100;
+    const totalInput = usage.inputTokens + cacheRead + cacheWrite;
+    if (totalInput > 0) cacheHitPct = (cacheRead / totalInput) * 100;
   }
-  if (usage && call.firstContentTime && end > call.firstContentTime && usage.outputTokens > 0) {
+  // Adapters that batch deltas can deliver the first delta long after
+  // generation started and finish almost immediately after it; a sub-500ms
+  // span then yields a meaningless (huge) average. Leave it unknown.
+  if (usage && call.firstContentTime && end - call.firstContentTime >= 500 && usage.outputTokens > 0) {
     avgDecode = usage.outputTokens / ((end - call.firstContentTime) / 1000);
   }
-  // Calibrate tokens-per-delta for this provider+model from the finished call.
-  if (usage && usage.outputTokens > 0 && call.events.length > 0) {
-    const tokensPerDelta = Math.min(8, Math.max(0.2, usage.outputTokens / call.events.length));
-    calibrations.set(`${call.provider}|${call.model}`, { tokensPerDelta, at: Date.now() });
+  // Calibrate this provider+model from the finished call. Prefer
+  // chars-per-token: it survives delta batching, unlike delta counts.
+  // Keep an EWMA so one unusual call does not replace the estimate outright.
+  const counted = call.events.filter((e) => isCountedKind(call.cfg, e.kind));
+  if (usage && usage.outputTokens > 0 && counted.length > 0) {
+    const key = `${call.provider}|${call.model}`;
+    const totalChars = counted.reduce((sum, e) => sum + e.chars, 0);
+    const sample = {
+      tokensPerDelta: Math.min(32, Math.max(0.2, usage.outputTokens / counted.length)),
+      charsPerToken: totalChars > 0 ? Math.min(12, Math.max(0.5, totalChars / usage.outputTokens)) : null,
+    };
+    const prev = calibrations.get(key);
+    calibrations.set(key, prev ? {
+      tokensPerDelta: prev.tokensPerDelta * 0.5 + sample.tokensPerDelta * 0.5,
+      charsPerToken: sample.charsPerToken == null ? prev.charsPerToken
+        : prev.charsPerToken == null ? sample.charsPerToken
+        : prev.charsPerToken * 0.5 + sample.charsPerToken * 0.5,
+      samples: prev.samples + 1,
+      at: Date.now(),
+    } : { ...sample, samples: 1, at: Date.now() });
   }
   return {
     provider: call.provider,
@@ -129,11 +165,14 @@ function currentView(call, calibrations, cfg, now) {
     let units = 0;
     let chars = 0;
     for (const e of call.events) {
-      if (e.t > cutoff) { units += 1; chars += e.chars; }
+      if (e.t > cutoff && isCountedKind(cfg, e.kind)) { units += 1; chars += e.chars; }
     }
     const calib = calibrations.get(`${call.provider}|${call.model}`);
-    const tokensPerDelta = calib?.tokensPerDelta ?? 1;
-    instantTokS = (units / (spanMs / 1000)) * tokensPerDelta;
+    let tokensInWindow;
+    if (calib?.charsPerToken) tokensInWindow = chars / calib.charsPerToken;
+    else if (calib?.tokensPerDelta) tokensInWindow = units * calib.tokensPerDelta;
+    else tokensInWindow = chars / DEFAULT_CHARS_PER_TOKEN;
+    instantTokS = tokensInWindow / (spanMs / 1000);
     charsPerSec = chars / (spanMs / 1000);
   }
   return {
@@ -206,9 +245,10 @@ export function apply(ctx, config) {
 
   // Same-origin JSON snapshot for the Client dock bar. Stats only (no
   // prompt/response content), so anonymous read is acceptable here.
-  const webServer = ctx.get?.('webServer');
-  if (webServer) {
-    ctx.effect(() => webServer.register({
+  // Register through ctx.inject so the route appears when the webServer
+  // service becomes available, not only if it already exists at apply time.
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: '/api/speed-meter',
       auth: 'anonymous',
@@ -235,6 +275,6 @@ export function apply(ctx, config) {
           { headers: { 'Cache-Control': 'no-store' } },
         );
       },
-    }));
-  }
+    }), 'speed-meter: /api/speed-meter route');
+  });
 }

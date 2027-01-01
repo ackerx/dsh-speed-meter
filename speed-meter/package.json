@@ -1,6 +1,6 @@
 {
   "name": "@local/speed-meter",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Instant inference and prefill speed meter for DSH sessions, measured from the llm/stream hook.",
